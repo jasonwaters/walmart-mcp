@@ -475,7 +475,8 @@ func TestGetOrderWithExplicitGroupAndRefunds(t *testing.T) {
 }
 
 func TestFormatToolErrorVariants(t *testing.T) {
-	assert.Contains(t, formatToolError(errors.New("access denied - cookies expired")).Error(), "set-session")
+	assert.Contains(t, formatToolError(errors.New("access denied - cookies expired")).Error(), "MCP Session Sync")
 	assert.Contains(t, formatToolError(errors.New("rate limited")).Error(), "wait before retrying")
 	assert.Contains(t, formatToolError(walmart.ErrBotChallenge).Error(), "bot protection")
+	assert.Contains(t, formatToolError(errors.New(`HTTP 412: {"appId":"PXu6b0qd2S"}`)).Error(), "MCP Session Sync")
 }

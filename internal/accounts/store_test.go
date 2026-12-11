@@ -232,3 +232,40 @@ func TestSaveFromCurlRejectsMissingRequiredCookies(t *testing.T) {
 	})
 	assert.ErrorContains(t, err, "missing required")
 }
+
+func TestSaveFromCookies(t *testing.T) {
+	dir := t.TempDir()
+	targetPath := filepath.Join(dir, "cookies-spouse.json")
+
+	res, err := SaveFromCookies(CookieSaveRequest{
+		Account:    "spouse",
+		TargetPath: targetPath,
+		UserAgent:  "Mozilla/5.0 Firefox/135.0",
+		Cookies: map[string]string{
+			"CID":      "cid-val",
+			"SPID":     "spid-val",
+			"auth":     "auth-val",
+			"customer": "cust-val",
+			"_px3":     "px-val",
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "spouse", res.Account)
+	assert.True(t, res.Ready)
+	assert.Equal(t, 5, res.CookieCount)
+	assert.True(t, res.EssentialCookies["customer"])
+
+	info, err := os.Stat(targetPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestSaveFromCookiesRejectsMissingRequiredCookie(t *testing.T) {
+	targetPath := filepath.Join(t.TempDir(), "cookies-jason.json")
+	_, err := SaveFromCookies(CookieSaveRequest{
+		Account:    "jason",
+		TargetPath: targetPath,
+		Cookies:    map[string]string{"CID": "only-cid"},
+	})
+	assert.ErrorContains(t, err, "missing required")
+}

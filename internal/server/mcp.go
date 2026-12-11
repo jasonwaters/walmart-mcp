@@ -36,26 +36,52 @@ var (
 	}
 )
 
+// Option configures optional Server behavior.
+type Option func(*Server)
+
+// WithSessionUploadToken enables POST /session and GET /session/status protected by token.
+func WithSessionUploadToken(token string) Option {
+	return func(s *Server) {
+		s.uploadToken = strings.TrimSpace(token)
+	}
+}
+
+// WithCookieSaver overrides the persistence/verification implementation for POST /session.
+func WithCookieSaver(saver CookieSaver) Option {
+	return func(s *Server) {
+		if saver != nil {
+			s.cookieSaver = saver
+		}
+	}
+}
+
 // Server wraps the session Manager and exposes Walmart order history over MCP.
 type Server struct {
-	accounts *accounts.Manager
-	logger   *slog.Logger
-	version  string
+	accounts    *accounts.Manager
+	logger      *slog.Logger
+	version     string
+	uploadToken string
+	cookieSaver CookieSaver
 }
 
 // New constructs a Server bound to the given accounts Manager.
-func New(mgr *accounts.Manager, logger *slog.Logger, version string) *Server {
+func New(mgr *accounts.Manager, logger *slog.Logger, version string, opts ...Option) *Server {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	if version == "" {
 		version = "dev"
 	}
-	return &Server{
-		accounts: mgr,
-		logger:   logger,
-		version:  version,
+	s := &Server{
+		accounts:    mgr,
+		logger:      logger,
+		version:     version,
+		cookieSaver: defaultCookieSaver{},
 	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
 
 // NewMCPServer builds an MCP server instance with all Walmart tools registered.
@@ -90,6 +116,7 @@ func (s *Server) NewHTTPHandler() http.Handler {
 		Logger:    s.logger,
 	})
 	mux.Handle("/mcp", s.logMCPRequest(mcpHandler))
+	s.registerSessionEndpoints(mux)
 	return mux
 }
 
@@ -404,32 +431,40 @@ func (s *Server) registerLoginStatus(srv *mcp.Server) {
 }
 
 func (s *Server) handleLoginStatus(_ context.Context, _ *mcp.CallToolRequest, in loginStatusInput) (*mcp.CallToolResult, loginStatusOutput, error) {
-	names, _, err := s.accounts.Discover()
+	statuses, names, err := s.collectStatuses(in.Account)
 	if err != nil {
 		return nil, loginStatusOutput{}, err
 	}
-
-	now := time.Now()
-	out := loginStatusOutput{Logins: []accounts.SessionStatus{}}
-	for _, name := range names {
-		if in.Account != "" && in.Account != name {
-			continue
-		}
-		path, err := s.accounts.PathFor(name)
-		if err != nil {
-			return nil, out, err
-		}
-		st, err := accounts.ReadStatus(name, path, now)
-		if err != nil {
-			return nil, out, err
-		}
-		out.Logins = append(out.Logins, st)
-	}
-
+	out := loginStatusOutput{Logins: statuses}
 	if in.Account != "" && len(out.Logins) == 0 {
 		return nil, out, s.missingAccountError(in.Account, names)
 	}
 	return nil, out, nil
+}
+
+func (s *Server) collectStatuses(filterAccount string) ([]accounts.SessionStatus, []string, error) {
+	names, _, err := s.accounts.Discover()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	now := time.Now()
+	statuses := make([]accounts.SessionStatus, 0, len(names))
+	for _, name := range names {
+		if filterAccount != "" && filterAccount != name {
+			continue
+		}
+		path, err := s.accounts.PathFor(name)
+		if err != nil {
+			return nil, names, err
+		}
+		st, err := accounts.ReadStatus(name, path, now)
+		if err != nil {
+			return nil, names, err
+		}
+		statuses = append(statuses, st)
+	}
+	return statuses, names, nil
 }
 
 func (s *Server) missingAccountError(requested string, available []string) error {
@@ -444,15 +479,23 @@ func formatToolError(err error) error {
 	switch {
 	case errors.Is(err, accounts.ErrNoSessions):
 		return err
-	case errors.Is(err, walmart.ErrBotChallenge) || strings.Contains(msg, "456"):
-		return fmt.Errorf("%w. Walmart's bot protection triggered; refresh cookies from a browser getOrder cURL via 'walmart-mcp set-session'", err)
+	case isBotBlockError(err, msg):
+		return fmt.Errorf("%w. Walmart's bot protection blocked this session; open walmart.com in your browser and click the MCP Session Sync extension (or run 'walmart-mcp set-session') to refresh, then retry", err)
 	case strings.Contains(msg, "access denied") || strings.Contains(msg, "cookies expired") || strings.Contains(msg, "cookies might be stale"):
-		return fmt.Errorf("%w. The saved Walmart session has expired; refresh cookies from a browser getOrder cURL via 'walmart-mcp set-session'", err)
+		return fmt.Errorf("%w. The saved Walmart session has expired; open walmart.com in your browser and click the MCP Session Sync extension (or run 'walmart-mcp set-session') to refresh, then retry", err)
 	case strings.Contains(msg, "rate limited"):
 		return fmt.Errorf("%w. Walmart rate-limited this request; wait before retrying", err)
 	default:
 		return err
 	}
+}
+
+func isBotBlockError(err error, lowerMsg string) bool {
+	return errors.Is(err, walmart.ErrBotChallenge) ||
+		strings.Contains(lowerMsg, "http 412") ||
+		strings.Contains(lowerMsg, "http 456") ||
+		strings.Contains(lowerMsg, "pxu6b0qd2s") ||
+		strings.Contains(lowerMsg, "/blocked")
 }
 
 type statusRecorder struct {

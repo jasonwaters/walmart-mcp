@@ -1,0 +1,146 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/jasonwaters/walmart-mcp/internal/accounts"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type stubCookieSaver struct {
+	verifyCalled bool
+	saveCalled   bool
+	err          error
+}
+
+func (s *stubCookieSaver) Save(req accounts.CookieSaveRequest) (accounts.SaveResult, error) {
+	s.saveCalled = true
+	if s.err != nil {
+		return accounts.SaveResult{}, s.err
+	}
+	return accounts.SaveFromCookies(req)
+}
+
+func (s *stubCookieSaver) SaveAndVerify(_ context.Context, req accounts.CookieSaveRequest) (accounts.SaveResult, error) {
+	s.verifyCalled = true
+	if s.err != nil {
+		return accounts.SaveResult{}, s.err
+	}
+	res, err := accounts.SaveFromCookies(req)
+	if err != nil {
+		return res, err
+	}
+	res.Verified = true
+	res.RecentOrdersSample = 1
+	return res, nil
+}
+
+func TestSessionEndpointsDisabledWithoutToken(t *testing.T) {
+	mgr := accounts.NewManager(accounts.Config{SessionDir: t.TempDir()})
+	srv := New(mgr, nil, "test")
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(`{}`))
+	srv.NewHTTPHandler().ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestSessionUploadAuthAndSuccess(t *testing.T) {
+	dir := t.TempDir()
+	mgr := accounts.NewManager(accounts.Config{SessionDir: dir})
+	saver := &stubCookieSaver{}
+	srv := New(mgr, nil, "test", WithSessionUploadToken("secret-token"), WithCookieSaver(saver))
+	handler := srv.NewHTTPHandler()
+
+	t.Run("rejects_missing_auth", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(`{}`))
+		handler.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("rejects_wrong_token", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer wrong-token")
+		handler.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	})
+
+	t.Run("uploads_and_verifies_cookies", func(t *testing.T) {
+		body := `{
+			"account": "jason",
+			"user_agent": "Mozilla/5.0 Firefox/135.0",
+			"cookies": {"CID": "a", "SPID": "b", "auth": "c", "_px3": "d"}
+		}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.True(t, saver.verifyCalled)
+
+		var res accounts.SaveResult
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+		assert.Equal(t, "jason", res.Account)
+		assert.True(t, res.Verified)
+		assert.Equal(t, 4, res.CookieCount)
+	})
+
+	t.Run("status_endpoint_lists_saved_accounts", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/session/status", nil)
+		req.Header.Set("Authorization", "Bearer secret-token")
+		handler.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var out struct {
+			Accounts []accounts.SessionStatus `json:"accounts"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+		require.Len(t, out.Accounts, 1)
+		assert.Equal(t, "jason", out.Accounts[0].Account)
+	})
+}
+
+func TestSessionUploadErrorCases(t *testing.T) {
+	mgr := accounts.NewManager(accounts.Config{SessionDir: t.TempDir()})
+
+	t.Run("rejects_invalid_account_name", func(t *testing.T) {
+		srv := New(mgr, nil, "test", WithSessionUploadToken("tok"), WithCookieSaver(&stubCookieSaver{}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(`{"account":"../bad","cookies":{"CID":"a","SPID":"b","auth":"c"}}`))
+		req.Header.Set("Authorization", "Bearer tok")
+		srv.NewHTTPHandler().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("rejects_oversized_body", func(t *testing.T) {
+		srv := New(mgr, nil, "test", WithSessionUploadToken("tok"), WithCookieSaver(&stubCookieSaver{}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/session", bytes.NewReader(bytes.Repeat([]byte("a"), maxSessionBodyBytes+1)))
+		req.Header.Set("Authorization", "Bearer tok")
+		srv.NewHTTPHandler().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	})
+
+	t.Run("returns_422_when_walmart_refuses_session", func(t *testing.T) {
+		saver := &stubCookieSaver{err: errors.Join(accounts.ErrSessionRejected, errors.New("HTTP 412"))}
+		srv := New(mgr, nil, "test", WithSessionUploadToken("tok"), WithCookieSaver(saver))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(`{"account":"jason","cookies":{"CID":"a","SPID":"b","auth":"c"}}`))
+		req.Header.Set("Authorization", "Bearer tok")
+		srv.NewHTTPHandler().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+	})
+}

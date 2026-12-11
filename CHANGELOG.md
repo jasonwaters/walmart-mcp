@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- Optional `POST /session` and `GET /session/status` HTTP endpoints gated by `WALMART_SESSION_UPLOAD_TOKEN` / `WALMART_SESSION_UPLOAD_TOKEN_FILE` for browser-extension session refresh.
+- Structured cookie snapshot persistence (`SaveFromCookies` / `SaveAndVerifyFromCookies`) with `0600` atomic writes.
+- Actionable HTTP `412` (PerimeterX `PXu6b0qd2S` / `/blocked`) error guidance for MCP clients.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

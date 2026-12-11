@@ -33,6 +33,10 @@ const (
 var (
 	// ErrNoSessions indicates no saved Walmart session files were found.
 	ErrNoSessions = errors.New("no saved Walmart sessions")
+	// ErrInvalidSession indicates malformed or incomplete session input.
+	ErrInvalidSession = errors.New("invalid Walmart session")
+	// ErrSessionRejected indicates Walmart rejected the session during live verification.
+	ErrSessionRejected = errors.New("walmart refused session")
 
 	accountNamePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 	requiredCookies    = []string{"CID", "SPID", "auth"}
@@ -465,6 +469,139 @@ func finalizeSession(stagingPath, account, targetPath string, verified bool, sam
 		Verified:           verified,
 		RecentOrdersSample: sampleCount,
 	}, nil
+}
+
+// CookieSaveRequest holds a structured browser cookie snapshot uploaded by a client
+// such as the browser extension.
+type CookieSaveRequest struct {
+	Cookies      map[string]string
+	UserAgent    string
+	GetOrderHash string
+	Account      string
+	TargetPath   string
+	Logger       *slog.Logger
+}
+
+type persistedCookie struct {
+	Value      string    `json:"value"`
+	LastUpdate time.Time `json:"last_update"`
+	Source     string    `json:"source"`
+	Essential  bool      `json:"essential"`
+}
+
+type persistedRequestProfile struct {
+	GetOrderHash string            `json:"get_order_hash,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+}
+
+type persistedCookieFile struct {
+	Cookies        map[string]persistedCookie `json:"cookies"`
+	LastUpdate     time.Time                  `json:"last_update"`
+	RequestProfile *persistedRequestProfile   `json:"request_profile,omitempty"`
+}
+
+// SaveFromCookies validates a browser cookie snapshot and atomically writes it to
+// TargetPath without contacting Walmart.
+func SaveFromCookies(req CookieSaveRequest) (SaveResult, error) {
+	stagingPath, cleanup, err := stageSessionFromCookies(req)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	defer cleanup()
+
+	return finalizeSession(stagingPath, req.Account, req.TargetPath, false, 0)
+}
+
+// SaveAndVerifyFromCookies validates a browser cookie snapshot, verifies it against
+// Walmart with a lightweight history call, and atomically writes it to TargetPath.
+func SaveAndVerifyFromCookies(ctx context.Context, req CookieSaveRequest) (SaveResult, error) {
+	stagingPath, cleanup, err := stageSessionFromCookies(req)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	defer cleanup()
+
+	client, err := walmart.NewWalmartClient(walmart.ClientConfig{
+		CookieFile: stagingPath,
+		RateLimit:  defaultRateLimit,
+		AutoSave:   true,
+		Logger:     req.Logger,
+	})
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("create walmart client: %w", err)
+	}
+
+	orders, err := client.GetRecentOrders(ctx, 1)
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("not saved, %w: %w", ErrSessionRejected, err)
+	}
+
+	return finalizeSession(stagingPath, req.Account, req.TargetPath, true, len(orders))
+}
+
+func stageSessionFromCookies(req CookieSaveRequest) (string, func(), error) {
+	if err := ValidateAccountName(req.Account); err != nil {
+		return "", nil, fmt.Errorf("%w: %w", ErrInvalidSession, err)
+	}
+	if len(req.Cookies) == 0 {
+		return "", nil, fmt.Errorf("%w: cookie snapshot is empty", ErrInvalidSession)
+	}
+	for _, name := range requiredCookies {
+		if strings.TrimSpace(req.Cookies[name]) == "" {
+			return "", nil, fmt.Errorf("%w: missing required %s cookie", ErrInvalidSession, name)
+		}
+	}
+
+	dir := filepath.Dir(req.TargetPath)
+	if err := os.MkdirAll(dir, dirPermissions); err != nil {
+		return "", nil, fmt.Errorf("create session directory %s: %w", dir, err)
+	}
+
+	payload, err := marshalPersistedCookieFile(req, time.Now().UTC())
+	if err != nil {
+		return "", nil, err
+	}
+
+	stagingPath, err := writePrivateTempFile(dir, ".cookies-staging-*.json", payload)
+	if err != nil {
+		return "", nil, fmt.Errorf("write staging cookie file: %w", err)
+	}
+	cleanup := func() { _ = os.Remove(stagingPath) }
+	return stagingPath, cleanup, nil
+}
+
+func marshalPersistedCookieFile(req CookieSaveRequest, now time.Time) ([]byte, error) {
+	cookiesMap := make(map[string]persistedCookie, len(req.Cookies))
+	for name, value := range req.Cookies {
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		cookiesMap[name] = persistedCookie{
+			Value:      value,
+			LastUpdate: now,
+			Source:     "extension",
+			Essential:  slices.Contains(trackedCookies, name),
+		}
+	}
+
+	var profile *persistedRequestProfile
+	headers := map[string]string{}
+	if ua := strings.TrimSpace(req.UserAgent); ua != "" {
+		headers["user-agent"] = ua
+	}
+	hash := strings.TrimSpace(req.GetOrderHash)
+	if hash != "" || len(headers) > 0 {
+		profile = &persistedRequestProfile{
+			GetOrderHash: hash,
+			Headers:      headers,
+		}
+	}
+
+	return json.MarshalIndent(persistedCookieFile{
+		Cookies:        cookiesMap,
+		LastUpdate:     now,
+		RequestProfile: profile,
+	}, "", "  ")
 }
 
 func writePrivateTempFile(dir, pattern string, data []byte) (string, error) {
