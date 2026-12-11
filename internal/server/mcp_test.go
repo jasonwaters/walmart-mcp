@@ -18,9 +18,11 @@ import (
 )
 
 type fakeWalmart struct {
-	historyResp *walmart.PurchaseHistoryResponse
-	historyErr  error
-	lastReq     walmart.PurchaseHistoryRequest
+	historyResp  *walmart.PurchaseHistoryResponse
+	historyPages []*walmart.PurchaseHistoryResponse
+	historyErr   error
+	historyCalls int
+	lastReq      walmart.PurchaseHistoryRequest
 
 	searchRes []walmart.OrderSummary
 	searchErr error
@@ -36,6 +38,14 @@ func (f *fakeWalmart) GetPurchaseHistory(_ context.Context, req walmart.Purchase
 	f.lastReq = req
 	if f.historyErr != nil {
 		return nil, f.historyErr
+	}
+	if len(f.historyPages) > 0 {
+		idx := f.historyCalls
+		f.historyCalls++
+		if idx < len(f.historyPages) {
+			return f.historyPages[idx], nil
+		}
+		return &walmart.PurchaseHistoryResponse{}, nil
 	}
 	return f.historyResp, nil
 }
@@ -60,20 +70,8 @@ func (f *fakeWalmart) GetOrderLedger(_ context.Context, _ string) (*walmart.Orde
 	return f.ledgerRes, f.ledgerErr
 }
 
-func setupTestServer(t *testing.T, fake *fakeWalmart) (*Server, *mcp.ClientSession) {
+func setupTestServerWithDir(t *testing.T, dir string, fake *fakeWalmart) (*Server, *mcp.ClientSession) {
 	t.Helper()
-	dir := t.TempDir()
-	cookieJSON := `{
-		"cookies": {
-			"CID": {"value": "x", "essential": true},
-			"SPID": {"value": "y", "essential": true},
-			"auth": {"value": "z", "essential": true}
-		},
-		"last_update": "2026-12-11T10:00:00Z",
-		"request_profile": {"get_order_hash": "abcd"}
-	}`
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "cookies-jason.json"), []byte(cookieJSON), 0o600))
-
 	mgr := accounts.NewManager(accounts.Config{
 		SessionDir:     dir,
 		DefaultAccount: "jason",
@@ -94,6 +92,31 @@ func setupTestServer(t *testing.T, fake *fakeWalmart) (*Server, *mcp.ClientSessi
 	return srv, session
 }
 
+func setupTestServer(t *testing.T, fake *fakeWalmart) (*Server, *mcp.ClientSession) {
+	t.Helper()
+	dir := t.TempDir()
+	cookieJSON := `{
+		"cookies": {
+			"CID": {"value": "x", "essential": true},
+			"SPID": {"value": "y", "essential": true},
+			"auth": {"value": "z", "essential": true}
+		},
+		"last_update": "2026-12-11T10:00:00Z",
+		"request_profile": {"get_order_hash": "abcd"}
+	}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cookies-jason.json"), []byte(cookieJSON), 0o600))
+	return setupTestServerWithDir(t, dir, fake)
+}
+
+func makeHistoryPage(nextCursor string, orderIDs ...string) *walmart.PurchaseHistoryResponse {
+	resp := &walmart.PurchaseHistoryResponse{}
+	resp.Data.OrderHistoryV2.PageInfo.NextPageCursor = nextCursor
+	for _, id := range orderIDs {
+		resp.Data.OrderHistoryV2.OrderGroups = append(resp.Data.OrderHistoryV2.OrderGroups, walmart.OrderSummary{OrderID: id})
+	}
+	return resp
+}
+
 func TestHealthEndpoint(t *testing.T) {
 	srv, _ := setupTestServer(t, &fakeWalmart{})
 	rec := httptest.NewRecorder()
@@ -106,10 +129,7 @@ func TestHealthEndpoint(t *testing.T) {
 }
 
 func TestListOrdersTool(t *testing.T) {
-	resp := &walmart.PurchaseHistoryResponse{}
-	resp.Data.OrderHistoryV2.OrderGroups = []walmart.OrderSummary{
-		{OrderID: "2000123", GroupID: "0", Type: "IN_STORE", ItemCount: 3},
-	}
+	resp := makeHistoryPage("", "2000123")
 	fake := &fakeWalmart{historyResp: resp}
 	_, session := setupTestServer(t, fake)
 
@@ -126,8 +146,7 @@ func TestListOrdersTool(t *testing.T) {
 	require.False(t, result.IsError)
 
 	var out listOrdersOutput
-	text := result.Content[0].(*mcp.TextContent).Text
-	require.NoError(t, json.Unmarshal([]byte(text), &out))
+	require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &out))
 	assert.Equal(t, "jason", out.Account)
 	assert.Len(t, out.Orders, 1)
 	assert.Equal(t, "2000123", out.Orders[0].OrderID)
@@ -136,6 +155,54 @@ func TestListOrdersTool(t *testing.T) {
 	assert.Equal(t, "IN_STORE", *fake.lastReq.Type)
 	assert.NotNil(t, fake.lastReq.MinTimestamp)
 	assert.NotNil(t, fake.lastReq.MaxTimestamp)
+}
+
+func TestListOrdersPagination(t *testing.T) {
+	t.Run("stops_at_max_pages_with_has_more_true", func(t *testing.T) {
+		fake := &fakeWalmart{
+			historyPages: []*walmart.PurchaseHistoryResponse{
+				makeHistoryPage("cursor-2", "order-1"),
+				makeHistoryPage("cursor-3", "order-2"),
+			},
+		}
+		_, session := setupTestServer(t, fake)
+
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "list_orders",
+			Arguments: map[string]any{"max_pages": 2},
+		})
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+
+		var out listOrdersOutput
+		require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &out))
+		assert.Equal(t, 2, fake.historyCalls)
+		assert.Len(t, out.Orders, 2)
+		assert.True(t, out.HasMore)
+	})
+
+	t.Run("stops_early_when_cursor_exhausted", func(t *testing.T) {
+		fake := &fakeWalmart{
+			historyPages: []*walmart.PurchaseHistoryResponse{
+				makeHistoryPage("cursor-2", "order-1"),
+				makeHistoryPage("", "order-2"),
+			},
+		}
+		_, session := setupTestServer(t, fake)
+
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "list_orders",
+			Arguments: map[string]any{"max_pages": 5},
+		})
+		require.NoError(t, err)
+		require.False(t, result.IsError)
+
+		var out listOrdersOutput
+		require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &out))
+		assert.Equal(t, 2, fake.historyCalls)
+		assert.Len(t, out.Orders, 2)
+		assert.False(t, out.HasMore)
+	})
 }
 
 func TestSearchOrdersTool(t *testing.T) {
@@ -155,6 +222,30 @@ func TestSearchOrdersTool(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &out))
 	assert.Equal(t, "cheese", out.Query)
 	assert.Len(t, out.Orders, 1)
+}
+
+func TestSearchOrdersValidationErrors(t *testing.T) {
+	_, session := setupTestServer(t, &fakeWalmart{})
+
+	cases := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"blank_query", map[string]any{"query": "   "}, "query is required"},
+		{"limit_too_high", map[string]any{"query": "milk", "limit": 500}, "limit must be between"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "search_orders",
+				Arguments: tc.args,
+			})
+			require.NoError(t, err)
+			assert.True(t, res.IsError)
+			assert.Contains(t, res.Content[0].(*mcp.TextContent).Text, tc.want)
+		})
+	}
 }
 
 func TestGetOrderTool(t *testing.T) {
@@ -182,6 +273,17 @@ func TestGetOrderTool(t *testing.T) {
 	assert.Equal(t, 42.50, out.Order.PriceDetails.GrandTotal.Value)
 }
 
+func TestGetOrderRequiresOrderID(t *testing.T) {
+	_, session := setupTestServer(t, &fakeWalmart{})
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_order",
+		Arguments: map[string]any{"order_id": "   "},
+	})
+	require.NoError(t, err)
+	assert.True(t, res.IsError)
+	assert.Contains(t, res.Content[0].(*mcp.TextContent).Text, "order_id is required")
+}
+
 func TestGetOrderLedgerTool(t *testing.T) {
 	fake := &fakeWalmart{
 		ledgerRes: &walmart.OrderLedger{
@@ -206,20 +308,52 @@ func TestGetOrderLedgerTool(t *testing.T) {
 	assert.Equal(t, 25.00, out.Ledger.PaymentMethods[0].TotalCharged)
 }
 
+func TestGetOrderLedgerRequiresOrderID(t *testing.T) {
+	_, session := setupTestServer(t, &fakeWalmart{})
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_order_ledger",
+		Arguments: map[string]any{"order_id": ""},
+	})
+	require.NoError(t, err)
+	assert.True(t, res.IsError)
+	assert.Contains(t, res.Content[0].(*mcp.TextContent).Text, "order_id is required")
+}
+
 func TestLoginStatusTool(t *testing.T) {
 	_, session := setupTestServer(t, &fakeWalmart{})
 
-	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
-		Name: "login_status",
-	})
-	require.NoError(t, err)
-	require.False(t, result.IsError)
+	t.Run("all_accounts", func(t *testing.T) {
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "login_status"})
+		require.NoError(t, err)
+		require.False(t, result.IsError)
 
-	var out loginStatusOutput
-	require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &out))
-	require.Len(t, out.Logins, 1)
-	assert.Equal(t, "jason", out.Logins[0].Account)
-	assert.True(t, out.Logins[0].Ready)
+		var out loginStatusOutput
+		require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &out))
+		require.Len(t, out.Logins, 1)
+		assert.Equal(t, "jason", out.Logins[0].Account)
+		assert.True(t, out.Logins[0].Ready)
+	})
+
+	t.Run("unknown_account_returns_error", func(t *testing.T) {
+		result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "login_status",
+			Arguments: map[string]any{"account": "missing"},
+		})
+		require.NoError(t, err)
+		assert.True(t, result.IsError)
+		assert.Contains(t, result.Content[0].(*mcp.TextContent).Text, `no saved Walmart session "missing"`)
+	})
+
+	t.Run("empty_session_dir_returns_no_sessions_error", func(t *testing.T) {
+		_, emptySession := setupTestServerWithDir(t, t.TempDir(), &fakeWalmart{})
+		result, err := emptySession.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "login_status",
+			Arguments: map[string]any{"account": "jason"},
+		})
+		require.NoError(t, err)
+		assert.True(t, result.IsError)
+		assert.Contains(t, result.Content[0].(*mcp.TextContent).Text, accounts.ErrNoSessions.Error())
+	})
 }
 
 func TestBotChallengeErrorMessage(t *testing.T) {
@@ -236,11 +370,7 @@ func TestBotChallengeErrorMessage(t *testing.T) {
 }
 
 func TestStreamableHTTPEndToEnd(t *testing.T) {
-	resp := &walmart.PurchaseHistoryResponse{}
-	resp.Data.OrderHistoryV2.OrderGroups = []walmart.OrderSummary{
-		{OrderID: "2000555", GroupID: "1", Type: "DELIVERY", ItemCount: 4},
-	}
-	fake := &fakeWalmart{historyResp: resp}
+	fake := &fakeWalmart{historyResp: makeHistoryPage("", "2000555")}
 	srv, _ := setupTestServer(t, fake)
 
 	ts := httptest.NewServer(srv.NewHTTPHandler())

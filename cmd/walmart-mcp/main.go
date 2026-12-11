@@ -39,6 +39,10 @@ const (
 	transportStdio          = "stdio"
 	transportStreamableHTTP = "streamable-http"
 
+	defaultOrdersLimit  = 10
+	defaultHTTPPort     = 8000
+	minPort             = 1
+	maxPort             = 65535
 	maxCurlInputBytes   = 1 << 20
 	readHeaderTimeout   = 10 * time.Second
 	shutdownGracePeriod = 5 * time.Second
@@ -75,6 +79,20 @@ type usageError struct{ msg string }
 
 func (e usageError) Error() string { return e.msg }
 
+type runConfig struct {
+	Args    []string
+	Stdin   io.Reader
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Factory accounts.ClientFactory
+}
+
+type globalFlags struct {
+	sessionFile string
+	account     string
+	verbose     bool
+}
+
 type app struct {
 	stdin   io.Reader
 	stdout  io.Writer
@@ -87,10 +105,25 @@ type app struct {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Exit(run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, nil))
+	os.Exit(run(ctx, runConfig{
+		Args:   os.Args[1:],
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+	}))
 }
 
-func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, factory accounts.ClientFactory) int {
+func run(ctx context.Context, cfg runConfig) int {
+	parsed, command, rest, ok := parseGlobalFlags(cfg.Args, cfg.Stderr)
+	if !ok {
+		return exitUsage
+	}
+
+	a := newApp(cfg, parsed)
+	return a.exitCode(a.dispatch(ctx, command, rest))
+}
+
+func parseGlobalFlags(args []string, stderr io.Writer) (globalFlags, string, []string, bool) {
 	flags := flag.NewFlagSet("walmart-mcp", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	flags.Usage = func() { _, _ = fmt.Fprint(stderr, usage) }
@@ -99,72 +132,78 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	account := flags.String("account", "", "")
 	verbose := flags.Bool("v", false, "")
 	if err := flags.Parse(args); err != nil {
-		return exitUsage
+		return globalFlags{}, "", nil, false
 	}
 	if flags.NArg() == 0 {
 		flags.Usage()
-		return exitUsage
+		return globalFlags{}, "", nil, false
 	}
+	return globalFlags{
+		sessionFile: *sessionFile,
+		account:     *account,
+		verbose:     *verbose,
+	}, flags.Arg(0), flags.Args()[1:], true
+}
 
+func newApp(cfg runConfig, parsed globalFlags) *app {
 	level := slog.LevelInfo
-	if *verbose {
+	if parsed.verbose {
 		level = slog.LevelDebug
 	}
-	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: level}))
+	logger := slog.New(slog.NewTextHandler(cfg.Stderr, &slog.HandlerOptions{Level: level}))
 
-	resolvedSessionFile := *sessionFile
-	if resolvedSessionFile == "" && *account == "" {
-		resolvedSessionFile = os.Getenv("WALMART_SESSION")
+	sessionFile := parsed.sessionFile
+	if sessionFile == "" && parsed.account == "" {
+		sessionFile = os.Getenv("WALMART_SESSION")
 	}
-	resolvedAccount := *account
-	if resolvedAccount == "" {
-		resolvedAccount = "default"
+	account := parsed.account
+	if account == "" {
+		account = "default"
 	}
-	sessionDir := resolveSessionDir()
-
+	factory := cfg.Factory
 	if factory == nil {
 		factory = accounts.DefaultClientFactory(logger)
 	}
 
-	a := &app{
-		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderr,
+	return &app{
+		stdin:   cfg.Stdin,
+		stdout:  cfg.Stdout,
+		stderr:  cfg.Stderr,
 		logger:  logger,
-		account: resolvedAccount,
+		account: account,
 		manager: accounts.NewManager(accounts.Config{
-			SessionDir:     sessionDir,
-			SessionFile:    resolvedSessionFile,
-			DefaultAccount: resolvedAccount,
+			SessionDir:     resolveSessionDir(),
+			SessionFile:    sessionFile,
+			DefaultAccount: account,
 			Factory:        factory,
 		}),
 	}
+}
 
-	command, rest := flags.Arg(0), flags.Args()[1:]
-	var err error
+func (a *app) dispatch(ctx context.Context, command string, rest []string) error {
 	switch command {
 	case "set-session":
-		err = a.setSession(ctx, rest)
+		return a.setSession(ctx, rest)
 	case "status":
-		err = a.status()
+		return a.status()
 	case "orders":
-		err = a.orders(ctx, rest)
+		return a.orders(ctx, rest)
 	case "order":
-		err = a.order(ctx, rest)
+		return a.order(ctx, rest)
 	case "ledger":
-		err = a.ledger(ctx, rest)
+		return a.ledger(ctx, rest)
 	case "mcp":
-		err = a.serveMCP(ctx, rest)
+		return a.serveMCP(ctx, rest)
 	case "version":
-		_, err = fmt.Fprintln(stdout, "walmart-mcp", version)
+		_, err := fmt.Fprintln(a.stdout, "walmart-mcp", version)
+		return err
 	case "help", "-h", "--help":
-		flags.Usage()
+		_, err := fmt.Fprint(a.stderr, usage)
+		return err
 	default:
-		_, _ = fmt.Fprintf(stderr, "walmart-mcp: unknown command %q\n\n", command)
-		flags.Usage()
-		return exitUsage
+		_, _ = fmt.Fprintf(a.stderr, "walmart-mcp: unknown command %q\n\n%s", command, usage)
+		return usageError{fmt.Sprintf("unknown command %q", command)}
 	}
-	return a.exitCode(err)
 }
 
 func resolveSessionDir() string {
@@ -219,15 +258,38 @@ func (a *app) setSession(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	raw, err := io.ReadAll(io.LimitReader(a.stdin, maxCurlInputBytes))
+	raw, err := readBoundedStdin(a.stdin, maxCurlInputBytes)
 	if err != nil {
 		return err
 	}
-	res, err := accounts.SaveFromCurl(ctx, raw, a.account, targetPath, !*noVerify, a.logger)
+
+	req := accounts.SaveRequest{
+		CurlData:   raw,
+		Account:    a.account,
+		TargetPath: targetPath,
+		Logger:     a.logger,
+	}
+	var res accounts.SaveResult
+	if *noVerify {
+		res, err = accounts.SaveFromCurl(req)
+	} else {
+		res, err = accounts.SaveAndVerifyFromCurl(ctx, req)
+	}
 	if err != nil {
 		return err
 	}
 	return a.printJSON(res)
+}
+
+func readBoundedStdin(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("input exceeds maximum size of %d bytes", limit)
+	}
+	return data, nil
 }
 
 func (a *app) status() error {
@@ -245,7 +307,7 @@ func (a *app) status() error {
 func (a *app) orders(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("orders", flag.ContinueOnError)
 	flags.SetOutput(a.stderr)
-	limit := flags.Int("limit", 10, "number of orders to fetch")
+	limit := flags.Int("limit", defaultOrdersLimit, "number of orders to fetch")
 	search := flags.String("search", "", "optional search term")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err.Error()}
@@ -257,8 +319,8 @@ func (a *app) orders(ctx context.Context, args []string) error {
 	var list []walmart.OrderSummary
 	err := a.manager.WithClient(a.account, func(_ string, client accounts.WalmartAPI) error {
 		var fetchErr error
-		if strings.TrimSpace(*search) != "" {
-			list, fetchErr = client.SearchOrders(ctx, strings.TrimSpace(*search), *limit)
+		if term := strings.TrimSpace(*search); term != "" {
+			list, fetchErr = client.SearchOrders(ctx, term, *limit)
 		} else {
 			list, fetchErr = client.GetRecentOrders(ctx, *limit)
 		}
@@ -310,7 +372,7 @@ func (a *app) serveMCP(ctx context.Context, args []string) error {
 	flags.SetOutput(a.stderr)
 	transport := flags.String("transport", transportStdio, "transport: stdio or streamable-http")
 	host := flags.String("host", "127.0.0.1", "listen host for streamable-http")
-	port := flags.Int("port", 8000, "listen port for streamable-http")
+	port := flags.Int("port", defaultHTTPPort, "listen port for streamable-http")
 	if err := flags.Parse(args); err != nil {
 		return usageError{err.Error()}
 	}
@@ -326,35 +388,42 @@ func (a *app) serveMCP(ctx context.Context, args []string) error {
 
 	switch *transport {
 	case transportStdio:
-		if len(names) == 0 {
-			return fmt.Errorf("%w in %s (save one with: walmart-mcp set-session)", accounts.ErrNoSessions, a.manager.SessionDir())
-		}
-		a.logger.Info("serving Walmart orders over MCP", "transport", transportStdio, "accounts", strings.Join(names, ","), "default", def)
-		return srv.NewMCPServer().Run(ctx, &mcp.StdioTransport{})
-
+		return a.serveStdio(ctx, srv, names, def)
 	case transportStreamableHTTP:
-		if *port < 1 || *port > 65535 {
-			return usageError{fmt.Sprintf("port must be between 1 and 65535, not %d", *port)}
-		}
-		addr := net.JoinHostPort(*host, strconv.Itoa(*port))
-		httpServer := &http.Server{
-			Addr:              addr,
-			Handler:           srv.NewHTTPHandler(),
-			ReadHeaderTimeout: readHeaderTimeout,
-		}
-		go func() {
-			<-ctx.Done()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGracePeriod)
-			defer cancel()
-			_ = httpServer.Shutdown(shutdownCtx)
-		}()
-		a.logger.Info("serving Walmart orders over MCP", "transport", transportStreamableHTTP, "addr", addr, "accounts", strings.Join(names, ","), "default", def)
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-		return nil
-
+		return a.serveStreamableHTTP(ctx, srv, *host, *port, names, def)
 	default:
 		return usageError{fmt.Sprintf("transport must be %s or %s, not %q", transportStdio, transportStreamableHTTP, *transport)}
 	}
+}
+
+func (a *app) serveStdio(ctx context.Context, srv *server.Server, names []string, def string) error {
+	if len(names) == 0 {
+		return fmt.Errorf("%w in %s (save one with: walmart-mcp set-session)", accounts.ErrNoSessions, a.manager.SessionDir())
+	}
+	a.logger.Info("serving Walmart orders over MCP", "transport", transportStdio, "accounts", strings.Join(names, ","), "default", def)
+	return srv.NewMCPServer().Run(ctx, &mcp.StdioTransport{})
+}
+
+func (a *app) serveStreamableHTTP(ctx context.Context, srv *server.Server, host string, port int, names []string, def string) error {
+	if port < minPort || port > maxPort {
+		return usageError{fmt.Sprintf("port must be between %d and %d, not %d", minPort, maxPort, port)}
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           srv.NewHTTPHandler(),
+		ReadHeaderTimeout: readHeaderTimeout,
+	}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGracePeriod)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+	}()
+
+	a.logger.Info("serving Walmart orders over MCP", "transport", transportStreamableHTTP, "addr", addr, "accounts", strings.Join(names, ","), "default", def)
+	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }

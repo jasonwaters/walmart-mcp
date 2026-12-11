@@ -65,7 +65,28 @@ func TestManagerDiscoverAndDefault(t *testing.T) {
 	assert.Equal(t, "jason", def)
 }
 
-func TestManagerHotReloadsOnMtimeChange(t *testing.T) {
+func TestManagerSingleSessionFileOverride(t *testing.T) {
+	dir := t.TempDir()
+	singlePath := filepath.Join(dir, "cookies-custom.json")
+
+	mgr := NewManager(Config{SessionFile: singlePath})
+	names, def, err := mgr.Discover()
+	require.NoError(t, err)
+	assert.Empty(t, names)
+	assert.Empty(t, def)
+
+	require.NoError(t, os.WriteFile(singlePath, []byte(`{}`), 0o600))
+	names, def, err = mgr.Discover()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"custom"}, names)
+	assert.Equal(t, "custom", def)
+
+	resolved, err := mgr.PathFor("anything")
+	require.NoError(t, err)
+	assert.Equal(t, singlePath, resolved)
+}
+
+func TestManagerHotReloadsOnExternalMtimeChange(t *testing.T) {
 	dir := t.TempDir()
 	cookiePath := filepath.Join(dir, "cookies-jason.json")
 	require.NoError(t, os.WriteFile(cookiePath, []byte(`{}`), 0o600))
@@ -93,7 +114,6 @@ func TestManagerHotReloadsOnMtimeChange(t *testing.T) {
 	assert.Equal(t, 1, firstID)
 	assert.Equal(t, 1, secondID, "should reuse cached client when file mtime is unchanged")
 
-	// Simulate an external set-session writing a newer file.
 	future := time.Now().Add(5 * time.Second)
 	require.NoError(t, os.Chtimes(cookiePath, future, future))
 
@@ -101,7 +121,36 @@ func TestManagerHotReloadsOnMtimeChange(t *testing.T) {
 		thirdID = api.(*stubAPI).id
 		return nil
 	}))
-	assert.Equal(t, 2, thirdID, "should recreate client when cookie file mtime changes")
+	assert.Equal(t, 2, thirdID, "should recreate client when cookie file mtime changes externally")
+}
+
+func TestManagerReusesClientWhenCallUpdatesCookieFile(t *testing.T) {
+	dir := t.TempDir()
+	cookiePath := filepath.Join(dir, "cookies-jason.json")
+	require.NoError(t, os.WriteFile(cookiePath, []byte(`{}`), 0o600))
+
+	created := 0
+	mgr := NewManager(Config{
+		SessionDir:     dir,
+		DefaultAccount: "jason",
+		Factory: func(string) (WalmartAPI, error) {
+			created++
+			return &stubAPI{id: created}, nil
+		},
+	})
+
+	require.NoError(t, mgr.WithClient("jason", func(_ string, _ WalmartAPI) error {
+		// Simulate walmart-client-go AutoSave touching the cookie file during a call.
+		future := time.Now().Add(5 * time.Second)
+		return os.Chtimes(cookiePath, future, future)
+	}))
+
+	var nextID int
+	require.NoError(t, mgr.WithClient("jason", func(_ string, api WalmartAPI) error {
+		nextID = api.(*stubAPI).id
+		return nil
+	}))
+	assert.Equal(t, 1, nextID, "should not recreate client after an in-call AutoSave mtime bump")
 }
 
 func TestManagerReturnsErrNoSessionsWhenEmpty(t *testing.T) {
@@ -141,14 +190,18 @@ func TestReadStatus(t *testing.T) {
 	assert.False(t, st.EssentialCookies["customer"])
 }
 
-func TestSaveFromCurlNoVerify(t *testing.T) {
+func TestSaveFromCurl(t *testing.T) {
 	dir := t.TempDir()
 	targetPath := filepath.Join(dir, "cookies-jason.json")
 	curlInput := `curl 'https://www.walmart.com/orchestra/orders/graphql/getOrder/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef?variables=%7B%7D' \
   -H 'user-agent: Mozilla/5.0' \
   -b 'CID=abc; SPID=def; auth=ghi; customer=jkl'`
 
-	res, err := SaveFromCurl(context.Background(), []byte(curlInput), "jason", targetPath, false, nil)
+	res, err := SaveFromCurl(SaveRequest{
+		CurlData:   []byte(curlInput),
+		Account:    "jason",
+		TargetPath: targetPath,
+	})
 	require.NoError(t, err)
 	assert.True(t, res.Ready)
 	assert.False(t, res.Verified)
@@ -158,4 +211,24 @@ func TestSaveFromCurlNoVerify(t *testing.T) {
 	info, err := os.Stat(targetPath)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestSaveFromCurlRejectsEmptyInput(t *testing.T) {
+	targetPath := filepath.Join(t.TempDir(), "cookies-jason.json")
+	_, err := SaveFromCurl(SaveRequest{
+		CurlData:   []byte("   \n\t "),
+		Account:    "jason",
+		TargetPath: targetPath,
+	})
+	assert.ErrorContains(t, err, "empty input")
+}
+
+func TestSaveFromCurlRejectsMissingRequiredCookies(t *testing.T) {
+	targetPath := filepath.Join(t.TempDir(), "cookies-jason.json")
+	_, err := SaveFromCurl(SaveRequest{
+		CurlData:   []byte(`curl 'https://www.walmart.com/orders' -b 'CID=abc'`),
+		Account:    "jason",
+		TargetPath: targetPath,
+	})
+	assert.ErrorContains(t, err, "missing required")
 }

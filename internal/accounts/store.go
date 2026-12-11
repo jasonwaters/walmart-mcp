@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -26,6 +27,7 @@ const (
 
 	dirPermissions  = 0o700
 	filePermissions = 0o600
+	tenthsPrecision = 10
 )
 
 var (
@@ -140,23 +142,35 @@ func (m *Manager) SessionDir() string {
 // Discover returns all saved account names (sorted) and the default account name.
 func (m *Manager) Discover() ([]string, string, error) {
 	if m.sessionFile != "" {
-		if _, err := os.Stat(m.sessionFile); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, "", nil
-			}
-			return nil, "", err
-		}
-		name := AccountNameFromPath(m.sessionFile)
-		return []string{name}, name, nil
+		return m.discoverSingleFile()
 	}
 	if m.sessionDir == "" {
 		return nil, "", nil
 	}
 
-	pattern := filepath.Join(m.sessionDir, cookieFilePrefix+"*"+cookieFileSuffix)
+	names, err := discoverDirectoryAccounts(m.sessionDir)
+	if err != nil || len(names) == 0 {
+		return nil, "", err
+	}
+	return names, m.selectDefaultAccount(names), nil
+}
+
+func (m *Manager) discoverSingleFile() ([]string, string, error) {
+	if _, err := os.Stat(m.sessionFile); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, "", nil
+		}
+		return nil, "", err
+	}
+	name := AccountNameFromPath(m.sessionFile)
+	return []string{name}, name, nil
+}
+
+func discoverDirectoryAccounts(dir string) ([]string, error) {
+	pattern := filepath.Join(dir, cookieFilePrefix+"*"+cookieFileSuffix)
 	files, err := filepath.Glob(pattern)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	names := make([]string, 0, len(files))
@@ -167,15 +181,14 @@ func (m *Manager) Discover() ([]string, string, error) {
 		}
 	}
 	slices.Sort(names)
-	if len(names) == 0 {
-		return nil, "", nil
-	}
+	return names, nil
+}
 
-	def := m.defaultAccount
-	if !slices.Contains(names, def) {
-		def = names[0]
+func (m *Manager) selectDefaultAccount(names []string) string {
+	if slices.Contains(names, m.defaultAccount) {
+		return m.defaultAccount
 	}
-	return names, def, nil
+	return names[0]
 }
 
 // PathFor resolves the cookie file path for a specific account name.
@@ -296,27 +309,14 @@ func ReadStatus(account, path string, now time.Time) (SessionStatus, error) {
 		return SessionStatus{}, fmt.Errorf("parse session file %s: %w", path, err)
 	}
 
-	essential := make(map[string]bool, len(trackedCookies))
-	for _, name := range trackedCookies {
-		_, ok := raw.Cookies[name]
-		essential[name] = ok
-	}
-
-	ready := true
-	for _, name := range requiredCookies {
-		if !essential[name] {
-			ready = false
-			break
-		}
-	}
-
+	essential := extractEssentialCookies(raw.Cookies)
 	status := SessionStatus{
 		Account:          account,
 		SessionFile:      path,
 		CookieCount:      len(raw.Cookies),
 		HasGetOrderHash:  raw.RequestProfile.GetOrderHash != "",
 		EssentialCookies: essential,
-		Ready:            ready,
+		Ready:            hasAllRequiredCookies(essential),
 	}
 	if !raw.LastUpdate.IsZero() {
 		status.LastUpdate = raw.LastUpdate.Local().Format(time.RFC3339)
@@ -325,11 +325,37 @@ func ReadStatus(account, path string, now time.Time) (SessionStatus, error) {
 	return status, nil
 }
 
+func extractEssentialCookies[V any](cookies map[string]V) map[string]bool {
+	present := make(map[string]bool, len(trackedCookies))
+	for _, name := range trackedCookies {
+		_, ok := cookies[name]
+		present[name] = ok
+	}
+	return present
+}
+
+func hasAllRequiredCookies(present map[string]bool) bool {
+	for _, name := range requiredCookies {
+		if !present[name] {
+			return false
+		}
+	}
+	return true
+}
+
 func roundTenth(v float64) float64 {
 	if v < 0 {
 		return 0
 	}
-	return float64(int(v*10+0.5)) / 10
+	return math.Round(v*tenthsPrecision) / tenthsPrecision
+}
+
+// SaveRequest holds parameters for saving a browser cURL capture to a cookie file.
+type SaveRequest struct {
+	CurlData   []byte
+	Account    string
+	TargetPath string
+	Logger     *slog.Logger
 }
 
 // SaveResult summarizes a saved Walmart session after set-session succeeds.
@@ -339,55 +365,90 @@ type SaveResult struct {
 	RecentOrdersSample int  `json:"recent_orders_sample,omitempty"`
 }
 
-// SaveFromCurl parses a DevTools cURL command, optionally verifies it against Walmart,
-// and atomically writes the resulting cookie store to targetPath with 0600 permissions.
-func SaveFromCurl(ctx context.Context, curlData []byte, account, targetPath string, verify bool, logger *slog.Logger) (SaveResult, error) {
-	if len(strings.TrimSpace(string(curlData))) == 0 {
-		return SaveResult{}, errors.New("empty input: pipe a DevTools 'Copy as cURL' command on stdin")
-	}
-
-	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, dirPermissions); err != nil {
-		return SaveResult{}, fmt.Errorf("create session directory %s: %w", dir, err)
-	}
-
-	curlTmp, err := writePrivateTempFile(os.TempDir(), "walmart-curl-*", curlData)
+// SaveFromCurl parses a DevTools cURL capture and atomically writes it to TargetPath
+// without contacting Walmart.
+func SaveFromCurl(req SaveRequest) (SaveResult, error) {
+	stagingPath, _, cleanup, err := stageSessionFromCurl(req)
 	if err != nil {
-		return SaveResult{}, fmt.Errorf("stage curl input: %w", err)
+		return SaveResult{}, err
+	}
+	defer cleanup()
+
+	return finalizeSession(stagingPath, req.Account, req.TargetPath, false, 0)
+}
+
+// SaveAndVerifyFromCurl parses a DevTools cURL capture, verifies it against Walmart
+// by fetching a recent order, and atomically writes it to TargetPath.
+func SaveAndVerifyFromCurl(ctx context.Context, req SaveRequest) (SaveResult, error) {
+	stagingPath, client, cleanup, err := stageSessionFromCurl(req)
+	if err != nil {
+		return SaveResult{}, err
+	}
+	defer cleanup()
+
+	orders, err := client.GetRecentOrders(ctx, 1)
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("not saved, Walmart refused the session: %w", err)
+	}
+
+	return finalizeSession(stagingPath, req.Account, req.TargetPath, true, len(orders))
+}
+
+func stageSessionFromCurl(req SaveRequest) (string, *walmart.WalmartClient, func(), error) {
+	if len(strings.TrimSpace(string(req.CurlData))) == 0 {
+		return "", nil, nil, errors.New("empty input: pipe a DevTools 'Copy as cURL' command on stdin")
+	}
+
+	dir := filepath.Dir(req.TargetPath)
+	if err := os.MkdirAll(dir, dirPermissions); err != nil {
+		return "", nil, nil, fmt.Errorf("create session directory %s: %w", dir, err)
+	}
+
+	curlTmp, err := writePrivateTempFile(os.TempDir(), "walmart-curl-*", req.CurlData)
+	if err != nil {
+		return "", nil, nil, fmt.Errorf("stage curl input: %w", err)
 	}
 	defer func() { _ = os.Remove(curlTmp) }()
 
-	stagingFile, err := os.CreateTemp(dir, ".cookies-staging-*.json")
+	stagingPath, err := createStagingFile(dir)
 	if err != nil {
-		return SaveResult{}, fmt.Errorf("create staging cookie file: %w", err)
+		return "", nil, nil, err
 	}
-	stagingPath := stagingFile.Name()
-	_ = stagingFile.Close()
-	defer func() { _ = os.Remove(stagingPath) }()
+	cleanup := func() { _ = os.Remove(stagingPath) }
 
 	client, err := walmart.NewWalmartClient(walmart.ClientConfig{
 		CookieFile: stagingPath,
 		RateLimit:  defaultRateLimit,
 		AutoSave:   true,
-		Logger:     logger,
+		Logger:     req.Logger,
 	})
 	if err != nil {
-		return SaveResult{}, fmt.Errorf("create walmart client: %w", err)
+		cleanup()
+		return "", nil, nil, fmt.Errorf("create walmart client: %w", err)
 	}
 
 	if err := client.InitializeFromCurl(curlTmp); err != nil {
-		return SaveResult{}, fmt.Errorf("parse cURL capture: %w", err)
+		cleanup()
+		return "", nil, nil, fmt.Errorf("parse cURL capture: %w", err)
 	}
 
-	sampleCount := 0
-	if verify {
-		orders, err := client.GetRecentOrders(ctx, 1)
-		if err != nil {
-			return SaveResult{}, fmt.Errorf("not saved, Walmart refused the session: %w", err)
-		}
-		sampleCount = len(orders)
-	}
+	return stagingPath, client, cleanup, nil
+}
 
+func createStagingFile(dir string) (string, error) {
+	f, err := os.CreateTemp(dir, ".cookies-staging-*.json")
+	if err != nil {
+		return "", fmt.Errorf("create staging cookie file: %w", err)
+	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", fmt.Errorf("close staging cookie file: %w", err)
+	}
+	return name, nil
+}
+
+func finalizeSession(stagingPath, account, targetPath string, verified bool, sampleCount int) (SaveResult, error) {
 	if err := os.Chmod(stagingPath, filePermissions); err != nil {
 		return SaveResult{}, fmt.Errorf("chmod staging cookie file: %w", err)
 	}
@@ -401,7 +462,7 @@ func SaveFromCurl(ctx context.Context, curlData []byte, account, targetPath stri
 	}
 	return SaveResult{
 		SessionStatus:      status,
-		Verified:           verify,
+		Verified:           verified,
 		RecentOrdersSample: sampleCount,
 	}, nil
 }

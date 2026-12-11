@@ -126,67 +126,96 @@ func (s *Server) registerListOrders(srv *mcp.Server, annotations *mcp.ToolAnnota
 		Title:       "List Walmart orders",
 		Description: "Lists Walmart orders (in-store, delivery, and pickup), newest first, with order IDs, group IDs, dates, store info, and item summaries.",
 		Annotations: annotations,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listOrdersInput) (*mcp.CallToolResult, listOrdersOutput, error) {
-		req, maxPages, err := buildHistoryRequest(in)
-		if err != nil {
-			return nil, listOrdersOutput{}, err
-		}
+	}, s.handleListOrders)
+}
 
-		var out listOrdersOutput
-		err = s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
-			orders, hasMore, fetchErr := fetchOrderPages(ctx, client, req, maxPages)
-			if fetchErr != nil {
-				return fetchErr
-			}
-			out = listOrdersOutput{Account: account, Orders: orders, HasMore: hasMore}
-			return nil
-		})
-		if err != nil {
-			return nil, listOrdersOutput{}, formatToolError(err)
+func (s *Server) handleListOrders(ctx context.Context, _ *mcp.CallToolRequest, in listOrdersInput) (*mcp.CallToolResult, listOrdersOutput, error) {
+	req, maxPages, err := buildHistoryRequest(in)
+	if err != nil {
+		return nil, listOrdersOutput{}, err
+	}
+
+	var out listOrdersOutput
+	err = s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		orders, hasMore, fetchErr := fetchOrderPages(ctx, client, req, maxPages)
+		if fetchErr != nil {
+			return fetchErr
 		}
-		return nil, out, nil
+		out = listOrdersOutput{Account: account, Orders: orders, HasMore: hasMore}
+		return nil
 	})
+	if err != nil {
+		return nil, listOrdersOutput{}, formatToolError(err)
+	}
+	return nil, out, nil
 }
 
 func buildHistoryRequest(in listOrdersInput) (walmart.PurchaseHistoryRequest, int, error) {
-	limit := cmp.Or(in.Limit, defaultListLimit)
-	if limit < 1 || limit > maxListLimit {
-		return walmart.PurchaseHistoryRequest{}, 0, fmt.Errorf("limit must be between 1 and %d, got %d", maxListLimit, limit)
+	limit, err := validateBound("limit", cmp.Or(in.Limit, defaultListLimit), maxListLimit)
+	if err != nil {
+		return walmart.PurchaseHistoryRequest{}, 0, err
 	}
-	maxPages := cmp.Or(in.MaxPages, defaultMaxPages)
-	if maxPages < 1 || maxPages > maxPagesLimit {
-		return walmart.PurchaseHistoryRequest{}, 0, fmt.Errorf("max_pages must be between 1 and %d, got %d", maxPagesLimit, maxPages)
+	maxPages, err := validateBound("max_pages", cmp.Or(in.MaxPages, defaultMaxPages), maxPagesLimit)
+	if err != nil {
+		return walmart.PurchaseHistoryRequest{}, 0, err
 	}
 
 	req := walmart.PurchaseHistoryRequest{Limit: limit}
-
-	if kind := strings.TrimSpace(strings.ToLower(in.OrderType)); kind != "" && kind != "all" {
-		normalized, ok := validTypes[kind]
-		if !ok {
-			return walmart.PurchaseHistoryRequest{}, 0, fmt.Errorf("order_type must be all, IN_STORE, DELIVERY, or PICKUP (got %q)", in.OrderType)
-		}
-		req.Type = &normalized
+	if req.Type, err = normalizeOrderType(in.OrderType); err != nil {
+		return walmart.PurchaseHistoryRequest{}, 0, err
 	}
+	if err := applyDateRange(&req, in.Since, in.Until); err != nil {
+		return walmart.PurchaseHistoryRequest{}, 0, err
+	}
+	return req, maxPages, nil
+}
 
-	if in.Since != "" {
-		t, err := time.ParseInLocation(dateLayout, in.Since, time.Local)
+func validateBound(name string, value, max int) (int, error) {
+	if value < 1 || value > max {
+		return 0, fmt.Errorf("%s must be between 1 and %d, got %d", name, max, value)
+	}
+	return value, nil
+}
+
+func normalizeOrderType(raw string) (*string, error) {
+	kind := strings.TrimSpace(strings.ToLower(raw))
+	if kind == "" || kind == "all" {
+		return nil, nil
+	}
+	normalized, ok := validTypes[kind]
+	if !ok {
+		return nil, fmt.Errorf("order_type must be all, IN_STORE, DELIVERY, or PICKUP (got %q)", raw)
+	}
+	return &normalized, nil
+}
+
+func applyDateRange(req *walmart.PurchaseHistoryRequest, since, until string) error {
+	if since != "" {
+		t, err := parseLocalDate("since", since)
 		if err != nil {
-			return walmart.PurchaseHistoryRequest{}, 0, fmt.Errorf("invalid since date %q (want YYYY-MM-DD)", in.Since)
+			return err
 		}
 		ts := t.Unix()
 		req.MinTimestamp = &ts
 	}
-	if in.Until != "" {
-		t, err := time.ParseInLocation(dateLayout, in.Until, time.Local)
+	if until != "" {
+		t, err := parseLocalDate("until", until)
 		if err != nil {
-			return walmart.PurchaseHistoryRequest{}, 0, fmt.Errorf("invalid until date %q (want YYYY-MM-DD)", in.Until)
+			return err
 		}
-		// End of the specified local day.
+		// Inclusive end of the specified local day.
 		ts := t.AddDate(0, 0, 1).Unix() - 1
 		req.MaxTimestamp = &ts
 	}
+	return nil
+}
 
-	return req, maxPages, nil
+func parseLocalDate(field, raw string) (time.Time, error) {
+	t, err := time.ParseInLocation(dateLayout, raw, time.Local)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid %s date %q (want YYYY-MM-DD)", field, raw)
+	}
+	return t, nil
 }
 
 func fetchOrderPages(ctx context.Context, client accounts.WalmartAPI, req walmart.PurchaseHistoryRequest, maxPages int) ([]walmart.OrderSummary, bool, error) {
@@ -231,33 +260,35 @@ func (s *Server) registerSearchOrders(srv *mcp.Server, annotations *mcp.ToolAnno
 		Title:       "Search Walmart orders",
 		Description: "Searches Walmart order history for orders containing a specific item or keyword.",
 		Annotations: annotations,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in searchOrdersInput) (*mcp.CallToolResult, searchOrdersOutput, error) {
-		query := strings.TrimSpace(in.Query)
-		if query == "" {
-			return nil, searchOrdersOutput{}, errors.New("query is required")
-		}
-		limit := cmp.Or(in.Limit, defaultListLimit)
-		if limit < 1 || limit > maxListLimit {
-			return nil, searchOrdersOutput{}, fmt.Errorf("limit must be between 1 and %d, got %d", maxListLimit, limit)
-		}
+	}, s.handleSearchOrders)
+}
 
-		var out searchOrdersOutput
-		err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
-			orders, fetchErr := client.SearchOrders(ctx, query, limit)
-			if fetchErr != nil {
-				return fetchErr
-			}
-			if orders == nil {
-				orders = []walmart.OrderSummary{}
-			}
-			out = searchOrdersOutput{Account: account, Query: query, Orders: orders}
-			return nil
-		})
-		if err != nil {
-			return nil, searchOrdersOutput{}, formatToolError(err)
+func (s *Server) handleSearchOrders(ctx context.Context, _ *mcp.CallToolRequest, in searchOrdersInput) (*mcp.CallToolResult, searchOrdersOutput, error) {
+	query := strings.TrimSpace(in.Query)
+	if query == "" {
+		return nil, searchOrdersOutput{}, errors.New("query is required")
+	}
+	limit, err := validateBound("limit", cmp.Or(in.Limit, defaultListLimit), maxListLimit)
+	if err != nil {
+		return nil, searchOrdersOutput{}, err
+	}
+
+	var out searchOrdersOutput
+	err = s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		orders, fetchErr := client.SearchOrders(ctx, query, limit)
+		if fetchErr != nil {
+			return fetchErr
 		}
-		return nil, out, nil
+		if orders == nil {
+			orders = []walmart.OrderSummary{}
+		}
+		out = searchOrdersOutput{Account: account, Query: query, Orders: orders}
+		return nil
 	})
+	if err != nil {
+		return nil, searchOrdersOutput{}, formatToolError(err)
+	}
+	return nil, out, nil
 }
 
 type getOrderInput struct {
@@ -279,37 +310,40 @@ func (s *Server) registerGetOrder(srv *mcp.Server, annotations *mcp.ToolAnnotati
 		Title:       "Get a Walmart order",
 		Description: "Gets full details for one Walmart order: items with prices and quantities, subtotal, tax, driver tip, total with tip, refunded items, store info, and payment methods.",
 		Annotations: annotations,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getOrderInput) (*mcp.CallToolResult, getOrderOutput, error) {
-		orderID := strings.TrimSpace(in.OrderID)
-		if orderID == "" {
-			return nil, getOrderOutput{}, errors.New("order_id is required")
-		}
+	}, s.handleGetOrder)
+}
 
-		var out getOrderOutput
-		err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
-			var order *walmart.Order
-			var fetchErr error
-			if in.IsInStore != nil {
-				groupID := cmp.Or(strings.TrimSpace(in.GroupID), "0")
-				order, fetchErr = client.GetOrderWithGroup(ctx, orderID, groupID, *in.IsInStore)
-			} else {
-				order, fetchErr = client.GetOrderAutoDetect(ctx, orderID)
-			}
-			if fetchErr != nil {
-				return fetchErr
-			}
-			out = getOrderOutput{
-				Account:       account,
-				Order:         order,
-				RefundedItems: order.GetRefundedItems(),
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, getOrderOutput{}, formatToolError(err)
+func (s *Server) handleGetOrder(ctx context.Context, _ *mcp.CallToolRequest, in getOrderInput) (*mcp.CallToolResult, getOrderOutput, error) {
+	orderID := strings.TrimSpace(in.OrderID)
+	if orderID == "" {
+		return nil, getOrderOutput{}, errors.New("order_id is required")
+	}
+
+	var out getOrderOutput
+	err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		order, fetchErr := fetchOrder(ctx, client, orderID, in.GroupID, in.IsInStore)
+		if fetchErr != nil {
+			return fetchErr
 		}
-		return nil, out, nil
+		out = getOrderOutput{
+			Account:       account,
+			Order:         order,
+			RefundedItems: order.GetRefundedItems(),
+		}
+		return nil
 	})
+	if err != nil {
+		return nil, getOrderOutput{}, formatToolError(err)
+	}
+	return nil, out, nil
+}
+
+func fetchOrder(ctx context.Context, client accounts.WalmartAPI, orderID, groupID string, isInStore *bool) (*walmart.Order, error) {
+	if isInStore != nil {
+		resolvedGroup := cmp.Or(strings.TrimSpace(groupID), "0")
+		return client.GetOrderWithGroup(ctx, orderID, resolvedGroup, *isInStore)
+	}
+	return client.GetOrderAutoDetect(ctx, orderID)
 }
 
 type getOrderLedgerInput struct {
@@ -328,26 +362,28 @@ func (s *Server) registerGetOrderLedger(srv *mcp.Server, annotations *mcp.ToolAn
 		Title:       "Get Walmart order payment ledger",
 		Description: "Gets the finalized payment charges for a Walmart order (individual split credit card charges, charge dates, card last 4 digits, tip charges, and Walmart Cash) for matching bank transactions.",
 		Annotations: annotations,
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in getOrderLedgerInput) (*mcp.CallToolResult, getOrderLedgerOutput, error) {
-		orderID := strings.TrimSpace(in.OrderID)
-		if orderID == "" {
-			return nil, getOrderLedgerOutput{}, errors.New("order_id is required")
-		}
+	}, s.handleGetOrderLedger)
+}
 
-		var out getOrderLedgerOutput
-		err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
-			ledger, fetchErr := client.GetOrderLedger(ctx, orderID)
-			if fetchErr != nil {
-				return fetchErr
-			}
-			out = getOrderLedgerOutput{Account: account, Ledger: ledger}
-			return nil
-		})
-		if err != nil {
-			return nil, getOrderLedgerOutput{}, formatToolError(err)
+func (s *Server) handleGetOrderLedger(ctx context.Context, _ *mcp.CallToolRequest, in getOrderLedgerInput) (*mcp.CallToolResult, getOrderLedgerOutput, error) {
+	orderID := strings.TrimSpace(in.OrderID)
+	if orderID == "" {
+		return nil, getOrderLedgerOutput{}, errors.New("order_id is required")
+	}
+
+	var out getOrderLedgerOutput
+	err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		ledger, fetchErr := client.GetOrderLedger(ctx, orderID)
+		if fetchErr != nil {
+			return fetchErr
 		}
-		return nil, out, nil
+		out = getOrderLedgerOutput{Account: account, Ledger: ledger}
+		return nil
 	})
+	if err != nil {
+		return nil, getOrderLedgerOutput{}, formatToolError(err)
+	}
+	return nil, out, nil
 }
 
 type loginStatusInput struct {
@@ -364,37 +400,43 @@ func (s *Server) registerLoginStatus(srv *mcp.Server) {
 		Title:       "Walmart login status",
 		Description: "Shows the saved Walmart accounts, cookie counts, and age of the captured browser session without contacting Walmart.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: &closedWorld},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, in loginStatusInput) (*mcp.CallToolResult, loginStatusOutput, error) {
-		names, _, err := s.accounts.Discover()
+	}, s.handleLoginStatus)
+}
+
+func (s *Server) handleLoginStatus(_ context.Context, _ *mcp.CallToolRequest, in loginStatusInput) (*mcp.CallToolResult, loginStatusOutput, error) {
+	names, _, err := s.accounts.Discover()
+	if err != nil {
+		return nil, loginStatusOutput{}, err
+	}
+
+	now := time.Now()
+	out := loginStatusOutput{Logins: []accounts.SessionStatus{}}
+	for _, name := range names {
+		if in.Account != "" && in.Account != name {
+			continue
+		}
+		path, err := s.accounts.PathFor(name)
 		if err != nil {
-			return nil, loginStatusOutput{}, err
+			return nil, out, err
 		}
+		st, err := accounts.ReadStatus(name, path, now)
+		if err != nil {
+			return nil, out, err
+		}
+		out.Logins = append(out.Logins, st)
+	}
 
-		now := time.Now()
-		out := loginStatusOutput{Logins: []accounts.SessionStatus{}}
-		for _, name := range names {
-			if in.Account != "" && in.Account != name {
-				continue
-			}
-			path, err := s.accounts.PathFor(name)
-			if err != nil {
-				return nil, out, err
-			}
-			st, err := accounts.ReadStatus(name, path, now)
-			if err != nil {
-				return nil, out, err
-			}
-			out.Logins = append(out.Logins, st)
-		}
+	if in.Account != "" && len(out.Logins) == 0 {
+		return nil, out, s.missingAccountError(in.Account, names)
+	}
+	return nil, out, nil
+}
 
-		if in.Account != "" && len(out.Logins) == 0 {
-			if len(names) == 0 {
-				return nil, out, fmt.Errorf("%w in %s (save one with: walmart-mcp set-session)", accounts.ErrNoSessions, s.accounts.SessionDir())
-			}
-			return nil, out, fmt.Errorf("no saved Walmart session %q (have: %s)", in.Account, strings.Join(names, ", "))
-		}
-		return nil, out, nil
-	})
+func (s *Server) missingAccountError(requested string, available []string) error {
+	if len(available) == 0 {
+		return fmt.Errorf("%w in %s (save one with: walmart-mcp set-session)", accounts.ErrNoSessions, s.accounts.SessionDir())
+	}
+	return fmt.Errorf("no saved Walmart session %q (have: %s)", requested, strings.Join(available, ", "))
 }
 
 func formatToolError(err error) error {
