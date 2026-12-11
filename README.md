@@ -46,14 +46,29 @@ walmart-mcp mcp -transport streamable-http -host 0.0.0.0 -port 8000
 
 ## Docker
 
+Prebuilt images are published to GitHub Container Registry using [Semantic Versioning](https://semver.org/):
+
+- `ghcr.io/jasonwaters/walmart-mcp:<X.Y.Z>` — pinned release (e.g. `0.1.0`)
+- `ghcr.io/jasonwaters/walmart-mcp:<X.Y>` — latest patch within a minor release
+- `ghcr.io/jasonwaters/walmart-mcp:latest` — latest stable release
+- `ghcr.io/jasonwaters/walmart-mcp:edge` — latest `main` branch build
+
 ```sh
-docker build -t walmart-mcp .
 docker run --rm -p 8000:8000 \
   -v /path/to/config:/home/app/.config/walmart-mcp \
-  walmart-mcp
+  ghcr.io/jasonwaters/walmart-mcp:0.1.0
 ```
 
 Environment variables:
 
 - `WALMART_SESSION_DIR`: Directory storing `cookies-<account>.json` files (default in container: `/home/app/.config/walmart-mcp`).
 - `WALMART_SESSION`: Optional single cookie file override.
+
+## Releasing
+
+Tagging `vX.Y.Z` runs tests, publishes the versioned Docker tags (`X.Y.Z`, `X.Y`, `X`, `latest`) to GHCR with `main.version` embedded in the binary, and creates a GitHub Release:
+
+```sh
+git tag -a v0.1.0 -m "v0.1.0"
+git push origin v0.1.0
+```
