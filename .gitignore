@@ -1,5 +1,5 @@
 # Binaries
-walmart-mcp
+/walmart-mcp
 *.exe
 *.test
 *.out
