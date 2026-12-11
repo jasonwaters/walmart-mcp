@@ -68,10 +68,18 @@ func WithCookieSaver(saver CookieSaver) Option {
 	}
 }
 
+// WithPacer configures randomized jitter pacing before live Walmart calls.
+func WithPacer(pacer *Pacer) Option {
+	return func(s *Server) {
+		s.pacer = pacer
+	}
+}
+
 // Server wraps the session Manager and exposes Walmart order history over MCP.
 type Server struct {
 	accounts          *accounts.Manager
 	cache             *cache.Store
+	pacer             *Pacer
 	logger            *slog.Logger
 	version           string
 	verifyUploadToken func(string) bool
@@ -184,6 +192,9 @@ func (s *Server) handleListOrders(ctx context.Context, _ *mcp.CallToolRequest, i
 
 	var out listOrdersOutput
 	err = s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		if waitErr := s.pacer.Wait(ctx); waitErr != nil {
+			return waitErr
+		}
 		orders, hasMore, fetchErr := fetchOrderPages(ctx, client, req, maxPages)
 		if fetchErr != nil {
 			return fetchErr
@@ -322,6 +333,9 @@ func (s *Server) handleSearchOrders(ctx context.Context, _ *mcp.CallToolRequest,
 
 	var out searchOrdersOutput
 	err = s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		if waitErr := s.pacer.Wait(ctx); waitErr != nil {
+			return waitErr
+		}
 		orders, fetchErr := client.SearchOrders(ctx, query, limit)
 		if fetchErr != nil {
 			return fetchErr
@@ -382,6 +396,9 @@ func (s *Server) handleGetOrder(ctx context.Context, _ *mcp.CallToolRequest, in 
 
 	var out getOrderOutput
 	err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		if waitErr := s.pacer.Wait(ctx); waitErr != nil {
+			return waitErr
+		}
 		order, fetchErr := fetchOrder(ctx, client, orderID, in.GroupID, in.IsInStore)
 		if fetchErr != nil {
 			return fetchErr
@@ -453,6 +470,9 @@ func (s *Server) handleGetOrderLedger(ctx context.Context, _ *mcp.CallToolReques
 
 	var out getOrderLedgerOutput
 	err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
+		if waitErr := s.pacer.Wait(ctx); waitErr != nil {
+			return waitErr
+		}
 		ledger, fetchErr := client.GetOrderLedger(ctx, orderID)
 		if fetchErr != nil {
 			return fetchErr

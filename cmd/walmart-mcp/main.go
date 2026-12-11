@@ -402,7 +402,7 @@ func (a *app) serveMCP(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	srv := server.New(a.manager, a.logger, version, authOpt)
+	srv := server.New(a.manager, a.logger, version, authOpt, server.WithPacer(server.NewDefaultPacer()))
 
 	switch *transport {
 	case transportStdio:

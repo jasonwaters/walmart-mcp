@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-11
+
+### Added
+- Randomized per-request jitter (`2.5s`–`6.5s`) and periodic longer pauses (`10s`–`18s` every 15 live calls) before uncached Walmart requests to break metronomic bot-timing signatures.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added

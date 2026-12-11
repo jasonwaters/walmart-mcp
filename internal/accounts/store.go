@@ -22,7 +22,7 @@ const (
 	cookieFilePrefix = "cookies-"
 	cookieFileSuffix = ".json"
 
-	defaultRateLimit       = 4 * time.Second
+	defaultRateLimit       = 1 * time.Second
 	defaultLedgerRateLimit = 12 * time.Second
 
 	dirPermissions  = 0o700
