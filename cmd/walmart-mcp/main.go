@@ -216,15 +216,18 @@ func resolveSessionDir() string {
 	return ""
 }
 
-func resolveUploadToken() (string, error) {
+func resolveUploadAuthOption() (server.Option, error) {
+	if hash := strings.TrimSpace(os.Getenv("PASSWORD_HASH")); hash != "" {
+		return server.WithSessionUploadBcryptHash(hash), nil
+	}
 	if path := strings.TrimSpace(os.Getenv("WALMART_SESSION_UPLOAD_TOKEN_FILE")); path != "" {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("read WALMART_SESSION_UPLOAD_TOKEN_FILE: %w", err)
+			return nil, fmt.Errorf("read WALMART_SESSION_UPLOAD_TOKEN_FILE: %w", err)
 		}
-		return strings.TrimSpace(string(data)), nil
+		return server.WithSessionUploadToken(string(data)), nil
 	}
-	return strings.TrimSpace(os.Getenv("WALMART_SESSION_UPLOAD_TOKEN")), nil
+	return server.WithSessionUploadToken(os.Getenv("WALMART_SESSION_UPLOAD_TOKEN")), nil
 }
 
 func (a *app) exitCode(err error) int {
@@ -395,11 +398,11 @@ func (a *app) serveMCP(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	uploadToken, err := resolveUploadToken()
+	authOpt, err := resolveUploadAuthOption()
 	if err != nil {
 		return err
 	}
-	srv := server.New(a.manager, a.logger, version, server.WithSessionUploadToken(uploadToken))
+	srv := server.New(a.manager, a.logger, version, authOpt)
 
 	switch *transport {
 	case transportStdio:

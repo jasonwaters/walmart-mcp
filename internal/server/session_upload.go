@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/jasonwaters/walmart-mcp/internal/accounts"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const maxSessionBodyBytes = 1 << 20
@@ -39,8 +40,22 @@ type sessionUploadPayload struct {
 	Verify       *bool             `json:"verify,omitempty"`
 }
 
+func staticTokenVerifier(expected string) func(string) bool {
+	expectedBytes := []byte(expected)
+	return func(candidate string) bool {
+		return subtle.ConstantTimeCompare([]byte(candidate), expectedBytes) == 1
+	}
+}
+
+func bcryptTokenVerifier(hash string) func(string) bool {
+	hashBytes := []byte(hash)
+	return func(candidate string) bool {
+		return bcrypt.CompareHashAndPassword(hashBytes, []byte(candidate)) == nil
+	}
+}
+
 func (s *Server) registerSessionEndpoints(mux *http.ServeMux) {
-	if s.uploadToken == "" {
+	if s.verifyUploadToken == nil {
 		return
 	}
 	mux.HandleFunc("POST /session", s.requireUploadAuth(s.handleSessionUpload))
@@ -48,10 +63,9 @@ func (s *Server) registerSessionEndpoints(mux *http.ServeMux) {
 }
 
 func (s *Server) requireUploadAuth(next http.HandlerFunc) http.HandlerFunc {
-	expected := []byte(s.uploadToken)
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, ok := extractBearerToken(r.Header.Get("Authorization"))
-		if !ok || subtle.ConstantTimeCompare([]byte(token), expected) != 1 {
+		if !ok || !s.verifyUploadToken(token) {
 			writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

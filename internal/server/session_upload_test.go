@@ -13,6 +13,7 @@ import (
 	"github.com/jasonwaters/walmart-mcp/internal/accounts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 )
 
 type stubCookieSaver struct {
@@ -143,4 +144,25 @@ func TestSessionUploadErrorCases(t *testing.T) {
 		srv.NewHTTPHandler().ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
 	})
+}
+
+func TestSessionUploadWithBcryptHash(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("shared-gateway-secret"), bcrypt.MinCost)
+	require.NoError(t, err)
+
+	mgr := accounts.NewManager(accounts.Config{SessionDir: t.TempDir()})
+	srv := New(mgr, nil, "test", WithSessionUploadBcryptHash(string(hash)), WithCookieSaver(&stubCookieSaver{}))
+	handler := srv.NewHTTPHandler()
+
+	badRec := httptest.NewRecorder()
+	badReq := httptest.NewRequest(http.MethodGet, "/session/status", nil)
+	badReq.Header.Set("Authorization", "Bearer wrong")
+	handler.ServeHTTP(badRec, badReq)
+	assert.Equal(t, http.StatusUnauthorized, badRec.Code)
+
+	okRec := httptest.NewRecorder()
+	okReq := httptest.NewRequest(http.MethodGet, "/session/status", nil)
+	okReq.Header.Set("Authorization", "Bearer shared-gateway-secret")
+	handler.ServeHTTP(okRec, okReq)
+	assert.Equal(t, http.StatusOK, okRec.Code)
 }

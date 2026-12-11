@@ -39,10 +39,21 @@ var (
 // Option configures optional Server behavior.
 type Option func(*Server)
 
-// WithSessionUploadToken enables POST /session and GET /session/status protected by token.
+// WithSessionUploadToken enables POST /session and GET /session/status protected by a static token.
 func WithSessionUploadToken(token string) Option {
 	return func(s *Server) {
-		s.uploadToken = strings.TrimSpace(token)
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			s.verifyUploadToken = staticTokenVerifier(trimmed)
+		}
+	}
+}
+
+// WithSessionUploadBcryptHash enables POST /session and GET /session/status protected by a bcrypt hash.
+func WithSessionUploadBcryptHash(hash string) Option {
+	return func(s *Server) {
+		if trimmed := strings.TrimSpace(hash); trimmed != "" {
+			s.verifyUploadToken = bcryptTokenVerifier(trimmed)
+		}
 	}
 }
 
@@ -57,11 +68,11 @@ func WithCookieSaver(saver CookieSaver) Option {
 
 // Server wraps the session Manager and exposes Walmart order history over MCP.
 type Server struct {
-	accounts    *accounts.Manager
-	logger      *slog.Logger
-	version     string
-	uploadToken string
-	cookieSaver CookieSaver
+	accounts          *accounts.Manager
+	logger            *slog.Logger
+	version           string
+	verifyUploadToken func(string) bool
+	cookieSaver       CookieSaver
 }
 
 // New constructs a Server bound to the given accounts Manager.

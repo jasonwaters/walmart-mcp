@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Added
+- Support verifying `/session` and `/session/status` Bearer tokens directly against a bcrypt `PASSWORD_HASH` (sharing `mcp-auth-proxy`'s `auth.env` so only one secret is needed).
+
 ## [0.2.0] - 2026-12-11
 
 ### Added
