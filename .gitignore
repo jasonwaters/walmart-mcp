@@ -1,0 +1,13 @@
+# Binaries
+walmart-mcp
+*.exe
+*.test
+*.out
+
+# Local session captures and secrets
+curl.txt
+cookies*.json
+.env
+
+# OS / editor
+.DS_Store
