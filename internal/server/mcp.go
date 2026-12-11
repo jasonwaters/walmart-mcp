@@ -10,11 +10,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	walmart "github.com/eshaffer321/walmart-client-go/v2"
 	"github.com/jasonwaters/walmart-mcp/internal/accounts"
+	"github.com/jasonwaters/walmart-mcp/internal/cache"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -69,6 +71,7 @@ func WithCookieSaver(saver CookieSaver) Option {
 // Server wraps the session Manager and exposes Walmart order history over MCP.
 type Server struct {
 	accounts          *accounts.Manager
+	cache             *cache.Store
 	logger            *slog.Logger
 	version           string
 	verifyUploadToken func(string) bool
@@ -83,8 +86,13 @@ func New(mgr *accounts.Manager, logger *slog.Logger, version string, opts ...Opt
 	if version == "" {
 		version = "dev"
 	}
+	var cacheDir string
+	if mgr != nil && mgr.SessionDir() != "" {
+		cacheDir = filepath.Join(mgr.SessionDir(), "cache")
+	}
 	s := &Server{
 		accounts:    mgr,
+		cache:       cache.New(cacheDir),
 		logger:      logger,
 		version:     version,
 		cookieSaver: defaultCookieSaver{},
@@ -134,7 +142,8 @@ func (s *Server) NewHTTPHandler() http.Handler {
 func (s *Server) instructions() string {
 	base := `Reads the user's own walmart.com order history (in-store, delivery, and pickup).
 Use list_orders or search_orders to find orders, get_order for item-level prices/tax/tips/refunds, and get_order_ledger for actual posted credit-card charges (especially when an order was split into multiple bank charges or modified).
-Requests to Walmart are rate-limited (2s between order calls, 10s between ledger calls), so fetch only the orders you need.`
+IMPORTANT to avoid Walmart bot blocks: always pass is_in_store (true for IN_STORE, false for DELIVERY/PICKUP/GLASS) and group_id from list_orders when calling get_order — omitting is_in_store doubles requests to Walmart.
+Requests to Walmart are rate-limited (4s between order calls, 12s between ledger calls). Completed orders and ledgers are cached locally on disk, so if Walmart returns HTTP 412 mid-audit, ask the user to click MCP Session Sync and resume — already-fetched orders will return immediately from cache.`
 
 	names, def, err := s.accounts.Discover()
 	if err != nil || len(names) == 0 {
@@ -333,11 +342,13 @@ type getOrderInput struct {
 	Account   string `json:"account,omitempty" jsonschema:"which saved Walmart account to use; omit for the default"`
 	OrderID   string `json:"order_id" jsonschema:"Walmart order ID from list_orders or search_orders"`
 	GroupID   string `json:"group_id,omitempty" jsonschema:"optional groupId from list_orders; defaults to 0"`
-	IsInStore *bool  `json:"is_in_store,omitempty" jsonschema:"true for in-store receipt, false for delivery/pickup; omit to auto-detect"`
+	IsInStore *bool  `json:"is_in_store,omitempty" jsonschema:"true for IN_STORE receipts, false for DELIVERY/PICKUP/GLASS; always pass from list_orders when known to halve requests to Walmart"`
+	Refresh   bool   `json:"refresh,omitempty" jsonschema:"set true to bypass the local cache and re-fetch from Walmart"`
 }
 
 type getOrderOutput struct {
 	Account       string              `json:"account"`
+	Cached        bool                `json:"cached"`
 	Order         *walmart.Order      `json:"order"`
 	RefundedItems []walmart.OrderItem `json:"refunded_items,omitempty"`
 }
@@ -346,7 +357,7 @@ func (s *Server) registerGetOrder(srv *mcp.Server, annotations *mcp.ToolAnnotati
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_order",
 		Title:       "Get a Walmart order",
-		Description: "Gets full details for one Walmart order: items with prices and quantities, subtotal, tax, driver tip, total with tip, refunded items, store info, and payment methods.",
+		Description: "Gets full details for one Walmart order: items with prices and quantities, subtotal, tax, driver tip, total with tip, refunded items, store info, and payment methods. Results are cached locally on disk.",
 		Annotations: annotations,
 	}, s.handleGetOrder)
 }
@@ -357,14 +368,32 @@ func (s *Server) handleGetOrder(ctx context.Context, _ *mcp.CallToolRequest, in 
 		return nil, getOrderOutput{}, errors.New("order_id is required")
 	}
 
+	resolvedAccount, _ := s.resolveCacheAccount(in.Account)
+	if !in.Refresh && resolvedAccount != "" {
+		if cachedOrder, ok := cache.Get[*walmart.Order](s.cache, resolvedAccount, "order", orderID, time.Now()); ok && cachedOrder != nil {
+			return nil, getOrderOutput{
+				Account:       resolvedAccount,
+				Cached:        true,
+				Order:         cachedOrder,
+				RefundedItems: cachedOrder.GetRefundedItems(),
+			}, nil
+		}
+	}
+
 	var out getOrderOutput
 	err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
 		order, fetchErr := fetchOrder(ctx, client, orderID, in.GroupID, in.IsInStore)
 		if fetchErr != nil {
 			return fetchErr
 		}
+		now := time.Now()
+		ttl := cache.TTLForOrderDate(order.OrderDate, now)
+		if cacheErr := cache.Put(s.cache, account, "order", orderID, order, ttl, now); cacheErr != nil {
+			s.logger.Debug("failed to cache order", "order_id", orderID, "error", cacheErr)
+		}
 		out = getOrderOutput{
 			Account:       account,
+			Cached:        false,
 			Order:         order,
 			RefundedItems: order.GetRefundedItems(),
 		}
@@ -387,10 +416,12 @@ func fetchOrder(ctx context.Context, client accounts.WalmartAPI, orderID, groupI
 type getOrderLedgerInput struct {
 	Account string `json:"account,omitempty" jsonschema:"which saved Walmart account to use; omit for the default"`
 	OrderID string `json:"order_id" jsonschema:"Walmart order ID from list_orders or search_orders"`
+	Refresh bool   `json:"refresh,omitempty" jsonschema:"set true to bypass the local cache and re-fetch from Walmart"`
 }
 
 type getOrderLedgerOutput struct {
 	Account string               `json:"account"`
+	Cached  bool                 `json:"cached"`
 	Ledger  *walmart.OrderLedger `json:"ledger"`
 }
 
@@ -398,7 +429,7 @@ func (s *Server) registerGetOrderLedger(srv *mcp.Server, annotations *mcp.ToolAn
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_order_ledger",
 		Title:       "Get Walmart order payment ledger",
-		Description: "Gets the finalized payment charges for a Walmart order (individual split credit card charges, charge dates, card last 4 digits, tip charges, and Walmart Cash) for matching bank transactions.",
+		Description: "Gets the finalized payment charges for a Walmart order (individual split credit card charges, charge dates, card last 4 digits, tip charges, and Walmart Cash) for matching bank transactions. Results are cached locally on disk.",
 		Annotations: annotations,
 	}, s.handleGetOrderLedger)
 }
@@ -409,19 +440,46 @@ func (s *Server) handleGetOrderLedger(ctx context.Context, _ *mcp.CallToolReques
 		return nil, getOrderLedgerOutput{}, errors.New("order_id is required")
 	}
 
+	resolvedAccount, _ := s.resolveCacheAccount(in.Account)
+	if !in.Refresh && resolvedAccount != "" {
+		if cachedLedger, ok := cache.Get[*walmart.OrderLedger](s.cache, resolvedAccount, "ledger", orderID, time.Now()); ok && cachedLedger != nil {
+			return nil, getOrderLedgerOutput{
+				Account: resolvedAccount,
+				Cached:  true,
+				Ledger:  cachedLedger,
+			}, nil
+		}
+	}
+
 	var out getOrderLedgerOutput
 	err := s.accounts.WithClient(in.Account, func(account string, client accounts.WalmartAPI) error {
 		ledger, fetchErr := client.GetOrderLedger(ctx, orderID)
 		if fetchErr != nil {
 			return fetchErr
 		}
-		out = getOrderLedgerOutput{Account: account, Ledger: ledger}
+		now := time.Now()
+		// Finalized ledgers with charges are cached for 1 hour (or indefinitely once settled).
+		if cacheErr := cache.Put(s.cache, account, "ledger", orderID, ledger, cache.RecentOrderTTL, now); cacheErr != nil {
+			s.logger.Debug("failed to cache ledger", "order_id", orderID, "error", cacheErr)
+		}
+		out = getOrderLedgerOutput{Account: account, Cached: false, Ledger: ledger}
 		return nil
 	})
 	if err != nil {
 		return nil, getOrderLedgerOutput{}, formatToolError(err)
 	}
 	return nil, out, nil
+}
+
+func (s *Server) resolveCacheAccount(requested string) (string, bool) {
+	if requested != "" {
+		return requested, true
+	}
+	_, def, err := s.accounts.Discover()
+	if err != nil || def == "" {
+		return "", false
+	}
+	return def, true
 }
 
 type loginStatusInput struct {

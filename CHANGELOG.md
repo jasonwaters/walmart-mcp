@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+### Added
+- Persistent local on-disk cache (`$WALMART_SESSION_DIR/cache/<account>/`) for `get_order` and `get_order_ledger` responses (immutable for settled orders >7 days old, 1-hour TTL for recent orders, optional `refresh: true` bypass).
+- Defensive bot-mitigation tuning: 4s order pacing / 12s ledger pacing, and explicit MCP tool guidance to pass `is_in_store` + `group_id` from `list_orders` to halve requests to Walmart.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added

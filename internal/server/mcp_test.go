@@ -27,8 +27,9 @@ type fakeWalmart struct {
 	searchRes []walmart.OrderSummary
 	searchErr error
 
-	orderRes *walmart.Order
-	orderErr error
+	orderRes   *walmart.Order
+	orderErr   error
+	orderCalls int
 
 	ledgerRes *walmart.OrderLedger
 	ledgerErr error
@@ -59,10 +60,12 @@ func (f *fakeWalmart) SearchOrders(_ context.Context, _ string, _ int) ([]walmar
 }
 
 func (f *fakeWalmart) GetOrderAutoDetect(_ context.Context, _ string) (*walmart.Order, error) {
+	f.orderCalls++
 	return f.orderRes, f.orderErr
 }
 
 func (f *fakeWalmart) GetOrderWithGroup(_ context.Context, _, _ string, _ bool) (*walmart.Order, error) {
+	f.orderCalls++
 	return f.orderRes, f.orderErr
 }
 
@@ -271,6 +274,30 @@ func TestGetOrderTool(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(result.Content[0].(*mcp.TextContent).Text), &out))
 	assert.Equal(t, "2000123", out.Order.ID)
 	assert.Equal(t, 42.50, out.Order.PriceDetails.GrandTotal.Value)
+	assert.False(t, out.Cached)
+	assert.Equal(t, 1, fake.orderCalls)
+
+	// Second call hits local disk cache without calling Walmart again.
+	cachedRes, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_order",
+		Arguments: map[string]any{"order_id": "2000123"},
+	})
+	require.NoError(t, err)
+	var cachedOut getOrderOutput
+	require.NoError(t, json.Unmarshal([]byte(cachedRes.Content[0].(*mcp.TextContent).Text), &cachedOut))
+	assert.True(t, cachedOut.Cached)
+	assert.Equal(t, 1, fake.orderCalls)
+
+	// refresh: true bypasses the cache.
+	refreshedRes, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "get_order",
+		Arguments: map[string]any{"order_id": "2000123", "refresh": true},
+	})
+	require.NoError(t, err)
+	var refreshedOut getOrderOutput
+	require.NoError(t, json.Unmarshal([]byte(refreshedRes.Content[0].(*mcp.TextContent).Text), &refreshedOut))
+	assert.False(t, refreshedOut.Cached)
+	assert.Equal(t, 2, fake.orderCalls)
 }
 
 func TestGetOrderRequiresOrderID(t *testing.T) {
