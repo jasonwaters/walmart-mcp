@@ -94,6 +94,8 @@ func (s *Server) handleSessionUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.accounts.Invalidate(res.Account)
+
 	s.logger.Info("session updated via upload endpoint",
 		"account", res.Account,
 		"cookie_count", res.CookieCount,

@@ -206,6 +206,13 @@ func (m *Manager) PathFor(account string) (string, error) {
 	return SessionPath(m.sessionDir, account)
 }
 
+// Invalidate evicts the cached client for account so the next call reloads from disk.
+func (m *Manager) Invalidate(account string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.clients, account)
+}
+
 // WithClient resolves the requested account (or default when empty), hot-reloads the
 // client if its cookie file changed on disk, and invokes fn under the manager lock.
 func (m *Manager) WithClient(account string, fn func(resolvedAccount string, client WalmartAPI) error) error {

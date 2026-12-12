@@ -7,9 +7,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	walmart "github.com/eshaffer321/walmart-client-go/v2"
 	"github.com/jasonwaters/walmart-mcp/internal/accounts"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -165,4 +168,115 @@ func TestSessionUploadWithBcryptHash(t *testing.T) {
 	okReq.Header.Set("Authorization", "Bearer shared-gateway-secret")
 	handler.ServeHTTP(okRec, okReq)
 	assert.Equal(t, http.StatusOK, okRec.Code)
+}
+
+type noopWalmartAPI struct{}
+
+func (noopWalmartAPI) GetPurchaseHistory(context.Context, walmart.PurchaseHistoryRequest) (*walmart.PurchaseHistoryResponse, error) {
+	return nil, nil
+}
+func (noopWalmartAPI) GetRecentOrders(context.Context, int) ([]walmart.OrderSummary, error) {
+	return nil, nil
+}
+func (noopWalmartAPI) SearchOrders(context.Context, string, int) ([]walmart.OrderSummary, error) {
+	return nil, nil
+}
+func (noopWalmartAPI) GetOrderAutoDetect(context.Context, string) (*walmart.Order, error) {
+	return nil, nil
+}
+func (noopWalmartAPI) GetOrderWithGroup(context.Context, string, string, bool) (*walmart.Order, error) {
+	return nil, nil
+}
+func (noopWalmartAPI) GetOrderLedger(context.Context, string) (*walmart.OrderLedger, error) {
+	return nil, nil
+}
+
+type fixedMtimeCookieSaver struct {
+	fixedTime time.Time
+}
+
+func (f *fixedMtimeCookieSaver) Save(req accounts.CookieSaveRequest) (accounts.SaveResult, error) {
+	res, err := accounts.SaveFromCookies(req)
+	if err != nil {
+		return res, err
+	}
+	if chtimesErr := os.Chtimes(req.TargetPath, f.fixedTime, f.fixedTime); chtimesErr != nil {
+		return accounts.SaveResult{}, chtimesErr
+	}
+	return res, nil
+}
+
+func (f *fixedMtimeCookieSaver) SaveAndVerify(_ context.Context, req accounts.CookieSaveRequest) (accounts.SaveResult, error) {
+	res, err := f.Save(req)
+	if err == nil {
+		res.Verified = true
+	}
+	return res, err
+}
+
+func TestSessionUploadEvictsCachedClientEvenWithSameModTime(t *testing.T) {
+	dir := t.TempDir()
+	fixed := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+
+	factoryCalls := 0
+	mgr := accounts.NewManager(accounts.Config{
+		SessionDir: dir,
+		Factory: func(cookieFile string) (accounts.WalmartAPI, error) {
+			factoryCalls++
+			return noopWalmartAPI{}, nil
+		},
+	})
+	saver := &fixedMtimeCookieSaver{fixedTime: fixed}
+	srv := New(mgr, nil, "test", WithSessionUploadToken("tok"), WithCookieSaver(saver))
+	handler := srv.NewHTTPHandler()
+
+	// Seed initial session and warm the cached client.
+	path, err := mgr.PathFor("jason")
+	require.NoError(t, err)
+	_, err = saver.Save(accounts.CookieSaveRequest{
+		Account:    "jason",
+		TargetPath: path,
+		Cookies:    map[string]string{"CID": "old", "SPID": "old", "auth": "old"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, mgr.WithClient("jason", func(_ string, _ accounts.WalmartAPI) error { return nil }))
+	require.Equal(t, 1, factoryCalls)
+
+	// Upload a fresh session whose mtime collides with the previous write.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(`{"account":"jason","cookies":{"CID":"new","SPID":"new","auth":"new"}}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	handler.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	// Next tool call MUST rebuild the client instead of reusing the stale cached one.
+	require.NoError(t, mgr.WithClient("jason", func(_ string, _ accounts.WalmartAPI) error { return nil }))
+	assert.Equal(t, 2, factoryCalls, "expected POST /session to evict cached Walmart client even on mtime collision")
+}
+
+func TestSessionUploadPreservesExistingFileOnVerificationFailure(t *testing.T) {
+	dir := t.TempDir()
+	mgr := accounts.NewManager(accounts.Config{SessionDir: dir})
+	path, err := mgr.PathFor("jason")
+	require.NoError(t, err)
+	_, err = accounts.SaveFromCookies(accounts.CookieSaveRequest{
+		Account:    "jason",
+		TargetPath: path,
+		Cookies:    map[string]string{"CID": "good-cid", "SPID": "good-spid", "auth": "good-auth"},
+	})
+	require.NoError(t, err)
+	original, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	saver := &stubCookieSaver{err: errors.Join(accounts.ErrSessionRejected, errors.New("HTTP 412"))}
+	srv := New(mgr, nil, "test", WithSessionUploadToken("tok"), WithCookieSaver(saver))
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/session", strings.NewReader(`{"account":"jason","cookies":{"CID":"bad","SPID":"bad","auth":"bad"}}`))
+	req.Header.Set("Authorization", "Bearer tok")
+	srv.NewHTTPHandler().ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, string(original), string(after))
 }
